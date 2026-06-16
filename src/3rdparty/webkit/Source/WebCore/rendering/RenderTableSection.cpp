@@ -509,6 +509,13 @@ int RenderTableSection::layoutRows(int toAdd, int headHeight, int footHeight)
         int pageLogicalHeight = layoutState->m_pageLogicalHeight;
         int pageOffset = 0;
 
+        // wkhtmltopdf: the table repeats its header (<thead>) at the top of every continuation page.
+        // Expose that reserved band to the pagination of content laid out inside this section's cells
+        // (RenderBlock::adjustLinePositionForPagination / adjustForUnsplittableChild) so a cell that is
+        // split across a page break continues *below* the repeated header instead of underneath it.
+        // headHeight is 0 for the header/footer sections themselves, so they never reserve space for it.
+        layoutState->m_pageRepeatableLogicalHeight = headHeight;
+
         for (int r = 0; r < totalRows; ++r) {
             m_rowPos[r] += pageOffset;
             int remainingLogicalHeight = pageLogicalHeight - layoutState->pageLogicalOffset(m_rowPos[r]) % pageLogicalHeight;
@@ -529,7 +536,13 @@ int RenderTableSection::layoutRows(int toAdd, int headHeight, int footHeight)
                     rowRequiredHeight = cellRequiredHeight;
                 }
             }
-            int requiredHeight = max(logicalRowHeights[r], rowRequiredHeight);
+            // wkhtmltopdf: only relocate a whole row to the next page when it explicitly opts out of
+            // being split (page-break-inside: avoid). For such rows rowRequiredHeight already holds the
+            // tallest cell's content height, so keep the original max() behaviour. Every other row is
+            // allowed to split across the page break (filling the current page and continuing below the
+            // repeated header on the next), instead of jumping wholesale and leaving a blank gap.
+            bool keepRowTogether = rowRenderer && rowRenderer->style()->pageBreakInside() == PBAVOID;
+            int requiredHeight = keepRowTogether ? max(logicalRowHeights[r], rowRequiredHeight) : rowRequiredHeight;
             if (requiredHeight >= availableHeight && requiredHeight < pageLogicalHeight) {
                 pageOffset += remainingLogicalHeight + headHeight;
                 if (requiredHeight > availableHeight) {
