@@ -514,7 +514,11 @@ int RenderTableSection::layoutRows(int toAdd, int headHeight, int footHeight)
         // (RenderBlock::adjustLinePositionForPagination / adjustForUnsplittableChild) so a cell that is
         // split across a page break continues *below* the repeated header instead of underneath it.
         // headHeight is 0 for the header/footer sections themselves, so they never reserve space for it.
-        layoutState->m_pageRepeatableLogicalHeight = headHeight;
+        // Use max() with the value the LayoutState ctor propagated in from the enclosing pagination
+        // context: a table nested inside a cell of a header-repeating table (e.g. display:table content,
+        // or an inner <table>) has its own headHeight of 0, and must NOT clobber the outer table's
+        // reserved header band - its content still has to clear that band when it splits across a page.
+        layoutState->m_pageRepeatableLogicalHeight = max(headHeight, layoutState->m_pageRepeatableLogicalHeight);
 
         for (int r = 0; r < totalRows; ++r) {
             m_rowPos[r] += pageOffset;
