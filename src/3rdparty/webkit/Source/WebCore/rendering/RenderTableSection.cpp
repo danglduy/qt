@@ -553,6 +553,62 @@ int RenderTableSection::layoutRows(int toAdd, int headHeight, int footHeight)
         m_rowPos[totalRows] += pageOffset;
     }
 
+    // wkhtmltopdf measurement pass: when a row's content is taller than the page it splits across the
+    // page break. m_rowPos[]/logicalRowHeights[] above were computed from the cells' NATURAL (unpaginated)
+    // heights, so a split cell's real paginated height (content + page-break struts + reserved repeated-
+    // header band) exceeds logicalRowHeights[r]; the second loop below would then clamp the cell back
+    // (line ~692) and the following row, placed at the natural m_rowPos, would land on the split cell's
+    // overflowed tail -> adjacent rows overlap. Here we walk the rows top-to-bottom, position each
+    // rowSpan==1 cell at its now-final m_rowPos[r] and force a paginated relayout to read its real
+    // height (cell->height(), the same unit the clamp uses). Whenever that exceeds the natural row
+    // height we grow logicalRowHeights[r] and shift every following row down by the accumulated growth,
+    // so the next item starts immediately after the split cell (continuous packing). Processing rows in
+    // order means m_rowPos[r] is final before row r is measured, so the cell's page-relative top - and
+    // therefore its strut pattern/height - is the real one the second loop will reproduce. We clear
+    // intrinsic padding first so cell->height() reflects only border+padding+content (zero intrinsic
+    // padding); the second loop recomputes intrinsic padding from scratch and reads this as the cell's
+    // height-without-intrinsic-padding. rowSpan>1 cells are left to the second loop, which sizes them
+    // from the grown m_rowPos diffs (so a <th rowspan=N> spans the grown rows). When nothing splits,
+    // every measured cell->height() == logicalRowHeights[r], expansion stays 0 and both arrays are
+    // byte-identical to before -> strict no-op for normal tables. Fully gated on pagination.
+    if (view()->layoutState()->pageLogicalHeight()) {
+        int expansion = 0;
+        for (int r = 0; r < totalRows; ++r) {
+            m_rowPos[r] += expansion;
+            int rowReal = logicalRowHeights[r];
+            for (int c = 0; c < nEffCols; c++) {
+                CellStruct& cs = cellAt(r, c);
+                RenderTableCell* cell = cs.primaryCell();
+
+                if (!cell || cs.inColSpan || cell->rowSpan() != 1 || cell->row() != r)
+                    continue;
+
+                // Clear intrinsic padding so the measured cell->height() is border+padding+(paginated)
+                // content only - matching both the unit the clamp at the end of the second loop uses and
+                // the height-without-intrinsic-padding the second loop recomputes against.
+                cell->clearIntrinsicPadding();
+
+                // Position the cell at its final column/row position (mirror of the second loop's
+                // LTR/RTL placement) so its page-relative top - which drives the pagination struts - is
+                // exactly what the second loop will use, then force a paginated relayout to read height.
+                if (!style()->isLeftToRightDirection())
+                    cell->setLogicalLocation(table()->columnPositions()[nEffCols] - table()->columnPositions()[table()->colToEffCol(cell->col() + cell->colSpan())] + hspacing, m_rowPos[r]);
+                else
+                    cell->setLogicalLocation(table()->columnPositions()[c] + hspacing, m_rowPos[r]);
+                cell->setChildNeedsLayout(true, false);
+                cell->layoutIfNeeded();
+
+                if (cell->height() > rowReal)
+                    rowReal = cell->height();
+            }
+            if (rowReal > logicalRowHeights[r]) {
+                expansion += rowReal - logicalRowHeights[r];
+                logicalRowHeights[r] = rowReal;
+            }
+        }
+        m_rowPos[totalRows] += expansion;
+    }
+
     for (int r = 0; r < totalRows; r++) {
         // Set the row's x/y position and width/height.
         if (RenderTableRow* rowRenderer = m_grid[r].rowRenderer) {
