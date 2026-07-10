@@ -576,9 +576,33 @@ int RenderTableSection::layoutRows(int toAdd, int headHeight, int footHeight)
     // every measured cell->height() == logicalRowHeights[r], expansion stays 0 and both arrays are
     // byte-identical to before -> strict no-op for normal tables. Fully gated on pagination.
     if (view()->layoutState()->pageLogicalHeight()) {
+        LayoutState* layoutState = view()->layoutState();
+        int pageLogicalHeight = layoutState->m_pageLogicalHeight;
         int expansion = 0;
         for (int r = 0; r < totalRows; ++r) {
             m_rowPos[r] += expansion;
+
+            // wkhtmltopdf: a row that simply overflows onto a continuation page - without any of its
+            // content straddling a page break - lands at the page top, underneath the repeated <thead>
+            // that RenderTable re-paints there. The line-level reservation
+            // (RenderBlock::adjustLinePositionForPagination) only fires for content that crosses a break,
+            // so it misses this "whole row starts on the next page" case (previously handled by the
+            // whole-row relocation that we made opt-in). Do the row-level analogue here: if the row's top
+            // falls inside the repeated-header band of a continuation page, push it - and every following
+            // row - down so the row starts just below the header. m_pageRepeatableLogicalHeight is the
+            // reserved band (0 without a repeated header, so a no-op then); body rows on the table's first
+            // page sit below the in-flow <thead> (page-relative top >= the band), so only rows that land
+            // on a continuation page are affected.
+            int repeatableHeaderHeight = layoutState->m_pageRepeatableLogicalHeight;
+            if (repeatableHeaderHeight && repeatableHeaderHeight < pageLogicalHeight) {
+                int pageRelativeTop = layoutState->pageLogicalOffset(m_rowPos[r]) % pageLogicalHeight;
+                if (pageRelativeTop < repeatableHeaderHeight) {
+                    int headerPush = repeatableHeaderHeight - pageRelativeTop;
+                    expansion += headerPush;
+                    m_rowPos[r] += headerPush;
+                }
+            }
+
             int rowReal = logicalRowHeights[r];
             for (int c = 0; c < nEffCols; c++) {
                 CellStruct& cs = cellAt(r, c);
