@@ -623,6 +623,19 @@ int RenderTableSection::layoutRows(int toAdd, int headHeight, int footHeight)
                     cell->setLogicalLocation(table()->columnPositions()[nEffCols] - table()->columnPositions()[table()->colToEffCol(cell->col() + cell->colSpan())] + hspacing, m_rowPos[r]);
                 else
                     cell->setLogicalLocation(table()->columnPositions()[c] + hspacing, m_rowPos[r]);
+                // wkhtmltopdf: when a repeated <thead> reserves a header band on continuation pages, force the
+                // cell's descendant renderers to re-lay-out so block-level content (e.g. a <div> wrapping the
+                // text) re-paginates with that band. Such a cell may have been paginated earlier -- during
+                // RenderTableSection::layout(), before layoutRows set the band -- with a zero band, landing its
+                // split continuation directly under the repeated header; the shallow relayout below does not
+                // re-flow the block child, so those stale pagination struts survive. Re-flowing the subtree here
+                // recomputes them against the band. markParents=false so the in-progress table layout is not
+                // disturbed. Strict no-op without a repeated header (band is 0) and for cells whose content does
+                // not straddle a page break.
+                if (layoutState->m_pageRepeatableLogicalHeight) {
+                    for (RenderObject* o = cell->firstChild(); o; o = o->nextInPreOrder(cell))
+                        o->setNeedsLayout(true, false);
+                }
                 cell->setChildNeedsLayout(true, false);
                 cell->layoutIfNeeded();
 
