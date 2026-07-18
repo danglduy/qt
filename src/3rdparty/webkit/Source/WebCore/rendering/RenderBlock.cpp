@@ -6146,8 +6146,31 @@ void RenderBlock::adjustLinePositionForPagination(RootInlineBox* lineBox, int& d
             lineBox->setPaginationStrut(remainingLogicalHeight + pageRepeatableLogicalHeight);
             lineBox->setIsFirstAfterPageBreak(true);
         }
-    } else if (remainingLogicalHeight == pageLogicalHeight && lineBox != firstRootBox())
-        lineBox->setIsFirstAfterPageBreak(true);
+    } else {
+        if (remainingLogicalHeight == pageLogicalHeight && lineBox != firstRootBox())
+            lineBox->setIsFirstAfterPageBreak(true);
+        // wkhtmltopdf: a line can land inside the repeated-header band of a continuation page
+        // WITHOUT straddling a page break, so the push above never fires for it. This happens when
+        // the previous line ends exactly on the page boundary (remainingLogicalHeight < lineHeight
+        // is false for it), leaving this line to start exactly at the page top
+        // (remainingLogicalHeight == pageLogicalHeight) - right where the <thead> is re-painted -
+        // or when an earlier block-level strut moved this block to a page top, placing its first
+        // lines inside the band. Give such a line a strut that moves it just below the header band.
+        // m_pageRepeatableLogicalHeight is 0 outside header-repeating tables, keeping this a
+        // strict no-op there; content on the table's first page sits below the in-flow <thead>,
+        // so its page-relative offset is never inside the band and only continuation pages are
+        // affected.
+        int pageRepeatableLogicalHeight = layoutState->m_pageRepeatableLogicalHeight;
+        if (pageRepeatableLogicalHeight > 0 && pageRepeatableLogicalHeight < pageLogicalHeight) {
+            int pageRelativeOffset = pageLogicalHeight - remainingLogicalHeight; // 0 when exactly on a page boundary
+            if (pageRelativeOffset >= 0 && pageRelativeOffset < pageRepeatableLogicalHeight) {
+                int strut = pageRepeatableLogicalHeight - pageRelativeOffset;
+                delta += strut;
+                lineBox->setPaginationStrut(strut);
+                lineBox->setIsFirstAfterPageBreak(true);
+            }
+        }
+    }
 }
 
 int RenderBlock::collapsedMarginBeforeForChild(RenderBox* child) const
