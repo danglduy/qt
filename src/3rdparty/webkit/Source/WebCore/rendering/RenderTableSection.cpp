@@ -509,6 +509,17 @@ int RenderTableSection::layoutRows(int toAdd, int headHeight, int footHeight)
         int pageLogicalHeight = layoutState->m_pageLogicalHeight;
         int pageOffset = 0;
 
+        // wkhtmltopdf: the table repeats its header (<thead>) at the top of every continuation page.
+        // Expose that reserved band to the pagination of content laid out inside this section's cells
+        // (RenderBlock::adjustLinePositionForPagination / adjustForUnsplittableChild) so a cell that is
+        // split across a page break continues *below* the repeated header instead of underneath it.
+        // headHeight is 0 for the header/footer sections themselves, so they never reserve space for it.
+        // Use max() with the value the LayoutState ctor propagated in from the enclosing pagination
+        // context: a table nested inside a cell of a header-repeating table (e.g. display:table content,
+        // or an inner <table>) has its own headHeight of 0, and must NOT clobber the outer table's
+        // reserved header band - its content still has to clear that band when it splits across a page.
+        layoutState->m_pageRepeatableLogicalHeight = max(headHeight, layoutState->m_pageRepeatableLogicalHeight);
+
         for (int r = 0; r < totalRows; ++r) {
             m_rowPos[r] += pageOffset;
             int remainingLogicalHeight = pageLogicalHeight - layoutState->pageLogicalOffset(m_rowPos[r]) % pageLogicalHeight;
@@ -529,7 +540,13 @@ int RenderTableSection::layoutRows(int toAdd, int headHeight, int footHeight)
                     rowRequiredHeight = cellRequiredHeight;
                 }
             }
-            int requiredHeight = max(logicalRowHeights[r], rowRequiredHeight);
+            // wkhtmltopdf: only relocate a whole row to the next page when it explicitly opts out of
+            // being split (page-break-inside: avoid). For such rows rowRequiredHeight already holds the
+            // tallest cell's content height, so keep the original max() behaviour. Every other row is
+            // allowed to split across the page break (filling the current page and continuing below the
+            // repeated header on the next), instead of jumping wholesale and leaving a blank gap.
+            bool keepRowTogether = rowRenderer && rowRenderer->style()->pageBreakInside() == PBAVOID;
+            int requiredHeight = keepRowTogether ? max(logicalRowHeights[r], rowRequiredHeight) : rowRequiredHeight;
             if (requiredHeight >= availableHeight && requiredHeight < pageLogicalHeight) {
                 pageOffset += remainingLogicalHeight + headHeight;
                 if (requiredHeight > availableHeight) {
@@ -538,6 +555,119 @@ int RenderTableSection::layoutRows(int toAdd, int headHeight, int footHeight)
             }
         }
         m_rowPos[totalRows] += pageOffset;
+    }
+
+    // wkhtmltopdf measurement pass: when a row's content is taller than the page it splits across the
+    // page break. m_rowPos[]/logicalRowHeights[] above were computed from the cells' NATURAL (unpaginated)
+    // heights, so a split cell's real paginated height (content + page-break struts + reserved repeated-
+    // header band) exceeds logicalRowHeights[r]; the second loop below would then clamp the cell back
+    // (line ~692) and the following row, placed at the natural m_rowPos, would land on the split cell's
+    // overflowed tail -> adjacent rows overlap. Here we walk the rows top-to-bottom, position each
+    // rowSpan==1 cell at its now-final m_rowPos[r] and force a paginated relayout to read its real
+    // height (cell->height(), the same unit the clamp uses). Whenever that exceeds the natural row
+    // height we grow logicalRowHeights[r] and shift every following row down by the accumulated growth,
+    // so the next item starts immediately after the split cell (continuous packing). Processing rows in
+    // order means m_rowPos[r] is final before row r is measured, so the cell's page-relative top - and
+    // therefore its strut pattern/height - is the real one the second loop will reproduce. We clear
+    // intrinsic padding first so cell->height() reflects only border+padding+content (zero intrinsic
+    // padding); the second loop recomputes intrinsic padding from scratch and reads this as the cell's
+    // height-without-intrinsic-padding. rowSpan>1 cells are left to the second loop, which sizes them
+    // from the grown m_rowPos diffs (so a <th rowspan=N> spans the grown rows). When nothing splits,
+    // every measured cell->height() == logicalRowHeights[r], expansion stays 0 and both arrays are
+    // byte-identical to before -> strict no-op for normal tables. Fully gated on pagination.
+    if (view()->layoutState()->pageLogicalHeight()) {
+        LayoutState* layoutState = view()->layoutState();
+        int pageLogicalHeight = layoutState->m_pageLogicalHeight;
+        int expansion = 0;
+        for (int r = 0; r < totalRows; ++r) {
+            m_rowPos[r] += expansion;
+
+            // wkhtmltopdf: a row that simply overflows onto a continuation page - without any of its
+            // content straddling a page break - lands at the page top, underneath the repeated <thead>
+            // that RenderTable re-paints there. The line-level reservation
+            // (RenderBlock::adjustLinePositionForPagination) only fires for content that crosses a break,
+            // so it misses this "whole row starts on the next page" case (previously handled by the
+            // whole-row relocation that we made opt-in). Do the row-level analogue here: if the row's top
+            // falls inside the repeated-header band of a continuation page, push it - and every following
+            // row - down so the row starts just below the header. m_pageRepeatableLogicalHeight is the
+            // reserved band (0 without a repeated header, so a no-op then); body rows on the table's first
+            // page sit below the in-flow <thead> (page-relative top >= the band), so only rows that land
+            // on a continuation page are affected.
+            int repeatableHeaderHeight = layoutState->m_pageRepeatableLogicalHeight;
+            if (repeatableHeaderHeight && repeatableHeaderHeight < pageLogicalHeight) {
+                int pageRelativeTop = layoutState->pageLogicalOffset(m_rowPos[r]) % pageLogicalHeight;
+                if (pageRelativeTop < repeatableHeaderHeight) {
+                    int headerPush = repeatableHeaderHeight - pageRelativeTop;
+                    expansion += headerPush;
+                    m_rowPos[r] += headerPush;
+                }
+            }
+
+            int rowReal = logicalRowHeights[r];
+            for (int c = 0; c < nEffCols; c++) {
+                CellStruct& cs = cellAt(r, c);
+                RenderTableCell* cell = cs.primaryCell();
+
+                if (!cell || cs.inColSpan || cell->rowSpan() != 1 || cell->row() != r)
+                    continue;
+
+                // Clear intrinsic padding so the measured cell->height() is border+padding+(paginated)
+                // content only - matching both the unit the clamp at the end of the second loop uses and
+                // the height-without-intrinsic-padding the second loop recomputes against.
+                cell->clearIntrinsicPadding();
+
+                // Position the cell at its final column/row position (mirror of the second loop's
+                // LTR/RTL placement) so its page-relative top - which drives the pagination struts - is
+                // exactly what the second loop will use, then force a paginated relayout to read height.
+                if (!style()->isLeftToRightDirection())
+                    cell->setLogicalLocation(table()->columnPositions()[nEffCols] - table()->columnPositions()[table()->colToEffCol(cell->col() + cell->colSpan())] + hspacing, m_rowPos[r]);
+                else
+                    cell->setLogicalLocation(table()->columnPositions()[c] + hspacing, m_rowPos[r]);
+                // wkhtmltopdf: when a repeated <thead> reserves a header band on continuation pages, force the
+                // cell's descendant renderers to re-lay-out so block-level content (e.g. a <div> wrapping the
+                // text) re-paginates with that band. Such a cell may have been paginated earlier -- during
+                // RenderTableSection::layout(), before layoutRows set the band -- with a zero band, landing its
+                // split continuation directly under the repeated header; the shallow relayout below does not
+                // re-flow the block child, so those stale pagination struts survive. Re-flowing the subtree here
+                // recomputes them against the band. markParents=false so the in-progress table layout is not
+                // disturbed. Strict no-op without a repeated header (band is 0) and for cells whose content does
+                // not straddle a page break.
+                if (layoutState->m_pageRepeatableLogicalHeight) {
+                    for (RenderObject* o = cell->firstChild(); o; o = o->nextInPreOrder(cell))
+                        o->setNeedsLayout(true, false);
+                }
+                cell->setChildNeedsLayout(true, false);
+                cell->layoutIfNeeded();
+
+                if (cell->height() > rowReal)
+                    rowReal = cell->height();
+            }
+            if (rowReal > logicalRowHeights[r]) {
+                expansion += rowReal - logicalRowHeights[r];
+                logicalRowHeights[r] = rowReal;
+            }
+
+            // wkhtmltopdf: a row whose CONTENT fits on the current page can still have its box
+            // bottom (bottom padding + border) spill past the page boundary, painting its
+            // border-bottom as a stray rule inside the repeated-header band at the top of the next
+            // page - and leaving the current page WITHOUT the closing rule that tells the reader
+            // the item is complete (a missing rule at a page bottom reads as "row continues on the
+            // next page"). Pull the row's bottom edge back to the page boundary so the border
+            // paints at the bottom of the page its content ends on. Only the padding/border tail
+            // can occupy the band strip - the line-level band push (adjustLinePositionForPagination)
+            // guarantees no text line ends inside it - so the shrink can never clip content; it
+            // only trims this row's after-side padding. The following row then starts at the
+            // boundary, and the row-top band push above relocates it below the repeated header as
+            // usual. Band-gated: strict no-op without a repeated header.
+            if (repeatableHeaderHeight && repeatableHeaderHeight < pageLogicalHeight) {
+                int pageRelativeBottom = layoutState->pageLogicalOffset(m_rowPos[r] + logicalRowHeights[r]) % pageLogicalHeight;
+                if (pageRelativeBottom > 0 && pageRelativeBottom < repeatableHeaderHeight) {
+                    expansion -= pageRelativeBottom;
+                    logicalRowHeights[r] -= pageRelativeBottom;
+                }
+            }
+        }
+        m_rowPos[totalRows] += expansion;
     }
 
     for (int r = 0; r < totalRows; r++) {
