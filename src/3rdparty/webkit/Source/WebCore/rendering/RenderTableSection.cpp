@@ -646,6 +646,26 @@ int RenderTableSection::layoutRows(int toAdd, int headHeight, int footHeight)
                 expansion += rowReal - logicalRowHeights[r];
                 logicalRowHeights[r] = rowReal;
             }
+
+            // wkhtmltopdf: a row whose CONTENT fits on the current page can still have its box
+            // bottom (bottom padding + border) spill past the page boundary, painting its
+            // border-bottom as a stray rule inside the repeated-header band at the top of the next
+            // page - and leaving the current page WITHOUT the closing rule that tells the reader
+            // the item is complete (a missing rule at a page bottom reads as "row continues on the
+            // next page"). Pull the row's bottom edge back to the page boundary so the border
+            // paints at the bottom of the page its content ends on. Only the padding/border tail
+            // can occupy the band strip - the line-level band push (adjustLinePositionForPagination)
+            // guarantees no text line ends inside it - so the shrink can never clip content; it
+            // only trims this row's after-side padding. The following row then starts at the
+            // boundary, and the row-top band push above relocates it below the repeated header as
+            // usual. Band-gated: strict no-op without a repeated header.
+            if (repeatableHeaderHeight && repeatableHeaderHeight < pageLogicalHeight) {
+                int pageRelativeBottom = layoutState->pageLogicalOffset(m_rowPos[r] + logicalRowHeights[r]) % pageLogicalHeight;
+                if (pageRelativeBottom > 0 && pageRelativeBottom < repeatableHeaderHeight) {
+                    expansion -= pageRelativeBottom;
+                    logicalRowHeights[r] -= pageRelativeBottom;
+                }
+            }
         }
         m_rowPos[totalRows] += expansion;
     }
